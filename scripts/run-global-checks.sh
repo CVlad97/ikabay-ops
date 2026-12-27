@@ -3,94 +3,78 @@ set -euo pipefail
 
 BASE_DIR="${BASE_DIR:-/root/vladclaw}"
 REPORT_DIR="${REPORT_DIR:-$BASE_DIR/ikabay-ops/reports}"
-STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+NETWORK_TIMEOUT="${NETWORK_TIMEOUT:-20}"
+STAMP="$(date -u +%Y%m%dT%H%M%SZ)-$$"
 REPORT_FILE="$REPORT_DIR/global-check-$STAMP.md"
 
 mkdir -p "$REPORT_DIR"
+# One run at a time; do not start a second worker or timer.
+exec 9>"$REPORT_DIR/.global-check.lock"
+if ! flock -n 9; then echo "SKIP: global check already running"; exit 75; fi
 
-repos=(
-  "DELIKREOL|npm run typecheck;npm run lint;npm run build;npm run test:e2e"
-  "anbaybot|npm run typecheck;npm run lint;npm run build"
-  "Kaygo|pnpm run typecheck;pnpm run build"
-)
+# Publish only completed reports. A killed run leaves no final-looking partial report.
+REPORT_STAGE="$(mktemp -d "$REPORT_DIR/.global-check-$STAMP.XXXXXX")"
+REPORT_TMP="$REPORT_STAGE/report.md"
+trap 'rm -f -- "$REPORT_TMP"; rmdir -- "$REPORT_STAGE"' EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
 
+# This periodic monitor is read-only with respect to project worktrees.
+# Build/E2E belong to the existing isolated QA runner, never the live checkout.
+export GIT_OPTIONAL_LOCKS=0
+export GIT_TERMINAL_PROMPT=0
+repos=(DELIKREOL anbaybot Kaygo)
 urls=(
-  "DELIKREOL|https://cvlad97.github.io/DELIKREOL/"
+  "DELIKREOL|https://delikreol.com/"
   "anbaybot|https://cvlad97.github.io/anbaybot/"
   "Kaygo|https://cvlad97.github.io/Kaygo/"
 )
 
-echo "# Global Checks - $STAMP" >"$REPORT_FILE"
-echo >>"$REPORT_FILE"
-
+printf '# Global Checks - %s\n\n' "$STAMP" >"$REPORT_TMP"
 overall_fail=0
-
-run_cmd() {
-  local repo="$1"
-  local cmd="$2"
-  local workdir="$BASE_DIR/$repo"
-
-  echo "- \`$cmd\`" >>"$REPORT_FILE"
-  if (cd "$workdir" && eval "$cmd") >>"$REPORT_FILE" 2>&1; then
-    echo "  - status: PASS" >>"$REPORT_FILE"
-  else
-    echo "  - status: FAIL" >>"$REPORT_FILE"
-    overall_fail=1
+for repo in "${repos[@]}"; do
+  printf '## Repo: %s\n\n' "$repo" >>"$REPORT_TMP"
+  if [[ ! -d "$BASE_DIR/$repo" ]] || ! inside="$(timeout --kill-after=5s "${NETWORK_TIMEOUT}s" git -C "$BASE_DIR/$repo" rev-parse --is-inside-work-tree 2>/dev/null)" || [[ "$inside" != true ]]; then
+    printf -- '- BLOCKED: repository missing or not a Git worktree\n\n' >>"$REPORT_TMP"; overall_fail=1; continue
   fi
-}
-
-for entry in "${repos[@]}"; do
-  repo="${entry%%|*}"
-  cmd_list="${entry#*|}"
-
-  echo "## Repo: $repo" >>"$REPORT_FILE"
-  echo >>"$REPORT_FILE"
-
-  local_sha="$(git -C "$BASE_DIR/$repo" rev-parse --short HEAD)"
-  remote_sha="$(git -C "$BASE_DIR/$repo" ls-remote origin refs/heads/main | awk '{print substr($1,1,7)}')"
-  dirty="$(git -C "$BASE_DIR/$repo" status --porcelain | wc -l | tr -d ' ')"
-
-  echo "- local sha: \`$local_sha\`" >>"$REPORT_FILE"
-  echo "- remote sha (main): \`$remote_sha\`" >>"$REPORT_FILE"
-  if [[ "$local_sha" == "$remote_sha" ]]; then
-    echo "- sync: YES" >>"$REPORT_FILE"
-  else
-    echo "- sync: NO" >>"$REPORT_FILE"
-    overall_fail=1
+  # A directory inside a different Git repository is not the expected worktree.
+  if ! expected_root="$(cd -P -- "$BASE_DIR/$repo" && pwd -P)" || ! git_root="$(timeout --kill-after=5s "${NETWORK_TIMEOUT}s" git -C "$BASE_DIR/$repo" rev-parse --show-toplevel 2>/dev/null)" || ! actual_root="$(cd -P -- "$git_root" && pwd -P)" || [[ "$actual_root" != "$expected_root" ]]; then
+    printf -- '- BLOCKED: repository root mismatch or unknown\n\n' >>"$REPORT_TMP"; overall_fail=1; continue
   fi
-  echo "- dirty files: \`$dirty\`" >>"$REPORT_FILE"
-  if [[ "$dirty" != "0" ]]; then
-    overall_fail=1
-  fi
-  echo >>"$REPORT_FILE"
-  echo "### Commands" >>"$REPORT_FILE"
-
-  IFS=';' read -r -a commands <<<"$cmd_list"
-  for cmd in "${commands[@]}"; do
-    run_cmd "$repo" "$cmd"
-  done
-  echo >>"$REPORT_FILE"
+  if ! local_sha="$(timeout --kill-after=5s "${NETWORK_TIMEOUT}s" git -C "$BASE_DIR/$repo" rev-parse --verify HEAD 2>/dev/null)"; then local_sha=; fi
+  # HEAD resolves the actual remote default rather than assuming main.
+  # Do not put remote stderr (which may contain credentials) in evidence.
+  if remote_sha="$(timeout --kill-after=5s "${NETWORK_TIMEOUT}s" git -C "$BASE_DIR/$repo" ls-remote origin HEAD 2>/dev/null | awk 'NR==1 {print $1}')"; then :; else remote_sha=; fi
+  # Accept only complete object IDs before comparing or logging output.
+  sha_pattern='^([0-9a-f]{40}|[0-9a-f]{64})$'
+  [[ "$local_sha" =~ $sha_pattern ]] || local_sha=
+  [[ "$remote_sha" =~ $sha_pattern ]] || remote_sha=
+  if dirty_status="$(timeout --kill-after=5s "${NETWORK_TIMEOUT}s" git -C "$BASE_DIR/$repo" status --porcelain --untracked-files=normal --ignore-submodules=none 2>/dev/null)"; then
+    dirty="$(printf '%s\n' "$dirty_status" | awk 'NF{n++} END{print n+0}')"
+  else dirty=UNKNOWN; fi
+  printf -- '- local sha: `%s`\n- remote HEAD: `%s`\n- dirty files: `%s`\n' "${local_sha:-UNKNOWN}" "${remote_sha:-UNKNOWN}" "$dirty" >>"$REPORT_TMP"
+  # A clean parent checkout may still have missing or mismatched submodules.
+  # Never initialize/update them in this read-only monitor.
+  if timeout --kill-after=5s "${NETWORK_TIMEOUT}s" git -C "$BASE_DIR/$repo" submodule status --recursive 2>/dev/null | awk 'substr($0,1,1)!=" " {bad=1} END{exit bad?1:0}'; then
+    submodules=OK
+  else submodules=INCOMPLETE_OR_UNKNOWN; fi
+  printf -- '- submodules: %s\n' "$submodules" >>"$REPORT_TMP"
+  if [[ -n "$local_sha" && -n "$remote_sha" && "$local_sha" == "$remote_sha" && "$dirty" == 0 && "$submodules" == OK ]]; then
+    printf -- '- sync: YES\n' >>"$REPORT_TMP"
+  else printf -- '- sync: NO / UNKNOWN\n' >>"$REPORT_TMP"; overall_fail=1; fi
+  printf '\n- QA: UNVERIFIED (use existing isolated QA runner; no package scripts executed)\n\n' >>"$REPORT_TMP"
 done
 
-echo "## Public URLs" >>"$REPORT_FILE"
-echo >>"$REPORT_FILE"
+printf '## Public URLs\n\n' >>"$REPORT_TMP"
 for entry in "${urls[@]}"; do
-  name="${entry%%|*}"
-  url="${entry#*|}"
-  code="$(curl -s -L -o /dev/null -w "%{http_code}" "$url" || true)"
-  echo "- $name: [$url]($url) -> HTTP \`$code\`" >>"$REPORT_FILE"
-  if [[ "$code" != "200" ]]; then
-    overall_fail=1
-  fi
+  name="${entry%%|*}"; url="${entry#*|}"
+  if code="$(curl --connect-timeout 5 --max-time "$NETWORK_TIMEOUT" -s -L -o /dev/null -w '%{http_code}' "$url")"; then :; else code=transport_error; fi
+  printf -- '- %s: [%s](%s) -> HTTP `%s`\n' "$name" "$url" "$url" "${code:-unknown}" >>"$REPORT_TMP"
+  [[ "$code" == 200 ]] || overall_fail=1
 done
-
-echo >>"$REPORT_FILE"
-if [[ "$overall_fail" -eq 0 ]]; then
-  echo "## Result: PASS" >>"$REPORT_FILE"
-  echo "PASS: $REPORT_FILE"
-  exit 0
-fi
-
-echo "## Result: FAIL" >>"$REPORT_FILE"
-echo "FAIL: $REPORT_FILE"
-exit 1
+# A healthy monitor is not proof of QA, deployment sync or commercial readiness.
+if (( overall_fail == 0 )); then result=UNVERIFIED; overall_fail=2; else result=FAIL; fi
+printf '\n## Result: %s\n' "$result" >>"$REPORT_TMP"
+mv -- "$REPORT_TMP" "$REPORT_FILE"
+echo "$result: $REPORT_FILE"
+exit "$overall_fail"
