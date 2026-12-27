@@ -37,6 +37,10 @@ for repo in "${repos[@]}"; do
   if [[ ! -d "$BASE_DIR/$repo" ]] || ! inside="$(timeout --kill-after=5s "${NETWORK_TIMEOUT}s" git -C "$BASE_DIR/$repo" rev-parse --is-inside-work-tree 2>/dev/null)" || [[ "$inside" != true ]]; then
     printf -- '- BLOCKED: repository missing or not a Git worktree\n\n' >>"$REPORT_TMP"; overall_fail=1; continue
   fi
+  # A directory inside a different Git repository is not the expected worktree.
+  if ! expected_root="$(cd -P -- "$BASE_DIR/$repo" && pwd -P)" || ! git_root="$(timeout --kill-after=5s "${NETWORK_TIMEOUT}s" git -C "$BASE_DIR/$repo" rev-parse --show-toplevel 2>/dev/null)" || ! actual_root="$(cd -P -- "$git_root" && pwd -P)" || [[ "$actual_root" != "$expected_root" ]]; then
+    printf -- '- BLOCKED: repository root mismatch or unknown\n\n' >>"$REPORT_TMP"; overall_fail=1; continue
+  fi
   if ! local_sha="$(timeout --kill-after=5s "${NETWORK_TIMEOUT}s" git -C "$BASE_DIR/$repo" rev-parse --verify HEAD 2>/dev/null)"; then local_sha=; fi
   # HEAD resolves the actual remote default rather than assuming main.
   # Do not put remote stderr (which may contain credentials) in evidence.
@@ -45,7 +49,7 @@ for repo in "${repos[@]}"; do
   sha_pattern='^([0-9a-f]{40}|[0-9a-f]{64})$'
   [[ "$local_sha" =~ $sha_pattern ]] || local_sha=
   [[ "$remote_sha" =~ $sha_pattern ]] || remote_sha=
-  if dirty_status="$(timeout --kill-after=5s "${NETWORK_TIMEOUT}s" git -C "$BASE_DIR/$repo" status --porcelain 2>/dev/null)"; then
+  if dirty_status="$(timeout --kill-after=5s "${NETWORK_TIMEOUT}s" git -C "$BASE_DIR/$repo" status --porcelain --untracked-files=normal --ignore-submodules=none 2>/dev/null)"; then
     dirty="$(printf '%s\n' "$dirty_status" | awk 'NF{n++} END{print n+0}')"
   else dirty=UNKNOWN; fi
   printf -- '- local sha: `%s`\n- remote HEAD: `%s`\n- dirty files: `%s`\n' "${local_sha:-UNKNOWN}" "${remote_sha:-UNKNOWN}" "$dirty" >>"$REPORT_TMP"
