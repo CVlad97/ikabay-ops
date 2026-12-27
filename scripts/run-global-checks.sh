@@ -53,7 +53,13 @@ for repo in "${repos[@]}"; do
     dirty="$(printf '%s\n' "$dirty_status" | awk 'NF{n++} END{print n+0}')"
   else dirty=UNKNOWN; fi
   printf -- '- local sha: `%s`\n- remote HEAD: `%s`\n- dirty files: `%s`\n' "${local_sha:-UNKNOWN}" "${remote_sha:-UNKNOWN}" "$dirty" >>"$REPORT_TMP"
-  if [[ -n "$local_sha" && -n "$remote_sha" && "$local_sha" == "$remote_sha" && "$dirty" == 0 ]]; then
+  # A clean parent checkout may still have missing or mismatched submodules.
+  # Never initialize/update them in this read-only monitor.
+  if timeout --kill-after=5s "${NETWORK_TIMEOUT}s" git -C "$BASE_DIR/$repo" submodule status --recursive 2>/dev/null | awk 'substr($0,1,1)!=" " {bad=1} END{exit bad?1:0}'; then
+    submodules=OK
+  else submodules=INCOMPLETE_OR_UNKNOWN; fi
+  printf -- '- submodules: %s\n' "$submodules" >>"$REPORT_TMP"
+  if [[ -n "$local_sha" && -n "$remote_sha" && "$local_sha" == "$remote_sha" && "$dirty" == 0 && "$submodules" == OK ]]; then
     printf -- '- sync: YES\n' >>"$REPORT_TMP"
   else printf -- '- sync: NO / UNKNOWN\n' >>"$REPORT_TMP"; overall_fail=1; fi
   printf '\n- QA: UNVERIFIED (use existing isolated QA runner; no package scripts executed)\n\n' >>"$REPORT_TMP"
